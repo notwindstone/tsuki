@@ -1,135 +1,92 @@
 <script lang="ts">
-  import { toggleExtension } from "@/lib/extensions/toggle-extension";
-  import { removeExtension } from "@/lib/extensions/remove-extension";
-  import Image from "@/components/base/Image.svelte";
-  import Toggle from "@/components/base/Toggle.svelte";
-  import type { ManifestType } from "@/types/extensions/manifest.type";
-  import { Link, type Route } from "@/lib/routing";
-  import { getCurrentExtensionsState } from "@/states/extensions/extensions.svelte";
+  import Icon from "@/components/Icon.svelte";
+  import { normalizeError } from "@/lib/errors";
+  import { pluginsStore } from "@/stores/plugins.svelte";
+  import { settingsStore } from "@/stores/settings.svelte";
+  import type { InstalledPluginRecord } from "@/types/plugin";
+  import PluginSettingsForm from "./PluginSettingsForm.svelte";
 
-  let {
-    extension,
-    refetch,
-  }: {
-    "extension": [string, ManifestType];
-    "refetch"  : () => void;
-  } = $props();
+  let { plugin }: { plugin: InstalledPluginRecord } = $props();
+  const manifest = $derived(plugin.manifest);
 
-  const currentExtensionState = $derived(
-    getCurrentExtensionsState().currentExtensionsState[extension[0]],
-  );
+  let actionError = $state("");
 
-  /*
-   * assure typescript that this is an array of 'Route["path"]' typed elements even if it is not.
-   * this is needed, because a 'Link' element accepts only 'Route["path"]' typed urls, but extensions can make
-   * custom routes that are not in 'Route["path"]' type
-   */
-  const pages = (extension[1].pages ?? []) as Array<Route["path"]>;
+  async function toggle(input: HTMLInputElement) {
+    actionError = "";
+    try {
+      await pluginsStore.setEnabled(plugin.id, plugin.installedAt, input.checked);
+    } catch (error) {
+      input.checked = plugin.enabled;
+      actionError = "Could not change this extension. " + normalizeError(error).message;
+    }
+  }
+
+  async function remove() {
+    if (
+      settingsStore.settings.confirmDelete &&
+      !confirm(`Remove ${manifest.name} and its saved settings?`)
+    )
+      return;
+    actionError = "";
+    try {
+      await pluginsStore.remove(plugin.id, plugin.installedAt);
+    } catch (error) {
+      actionError = "Could not remove this extension. " + normalizeError(error).message;
+    }
+  }
 </script>
 
-<div class="relative w-full flex flex-col gap-2 rounded-md bg-neutral-100 p-2 dark:bg-neutral-900">
-  <div class="flex justify-between gap-2">
-    <div class="flex flex-nowrap gap-2">
-      <Image
-        classNames="!h-12 !w-12 shrink-0 rounded-md"
-        alt={`${extension[1].name}'s extension logo`}
-        src={extension[1].logo}
+<article
+  class="min-w-0 space-y-3 rounded-2xl border border-neutral-200 p-5 wrap-anywhere dark:border-neutral-800"
+>
+  <div class="flex items-start justify-between gap-3">
+    <h3 class="font-semibold">
+      {manifest.name} <span class="text-sm font-normal text-neutral-500">v{manifest.version}</span>
+    </h3>
+    <label class="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+      <input
+        type="checkbox"
+        class="size-4 accent-rose-600"
+        aria-label={`Enable ${manifest.name}`}
+        checked={plugin.enabled}
+        disabled={pluginsStore.loading}
+        onchange={(event) => toggle(event.currentTarget)}
       />
-      <div class="flex flex-col justify-center">
-        <div class="flex items-center gap-2">
-            <span>
-              {extension[1].name}
-            </span>
-          <span class="text-sm opacity-70">
-            {extension[1].version}
-          </span>
-        </div>
-        <p class="text-sm opacity-70">
-          {extension[1].authors.join(", ")}
-        </p>
-      </div>
-    </div>
-    <div class="flex flex-nowrap items-center gap-2 pr-8">
-      <Toggle
-        toggled={extension[1]?.enabled === true}
-        toggle={() => {
-          toggleExtension(extension[0]);
-          // re-fetching all extension manifests from local storage on every toggle may be expensive tho
-          refetch();
-        }}
-      />
-    </div>
+      Enabled
+    </label>
   </div>
-  {#if extension[1].categories && extension[1].categories.length > 0}
-    <div>
-      <p class="text-sm">
-        Categories:
-      </p>
-      <p class="text-sm opacity-70">
-        {extension[1].categories.join(", ")}
-      </p>
-    </div>
-  {/if}
-  {#if extension[1].languages && extension[1].languages.length > 0}
-    <div>
-      <p class="text-sm">
-        Languages:
-      </p>
-      <p class="text-sm opacity-70">
-        {extension[1].languages.join(", ")}
-      </p>
-    </div>
-  {/if}
-  {#if extension[1].description}
-    <div>
-      <p class="text-sm">
-        Description:
-      </p>
-      <p class="text-sm opacity-70">
-        {extension[1].description}
-      </p>
-    </div>
-  {/if}
-  {#if pages && pages.length > 0}
-    <div>
-      <p class="text-sm">
-        Pages:
-      </p>
-      {#each pages as url (url)}
-        <Link class="mr-2 text-sm opacity-70 transition-[opacity] hover:opacity-100" href={url}>
-          {url}
-        </Link>
-      {/each}
-    </div>
-  {/if}
-  {#if currentExtensionState !== undefined}
-    <div>
-      <p class="text-sm">
-        Status:
-      </p>
-      <div class="text-sm opacity-70">
-        {currentExtensionState.status}
-      </div>
-    </div>
-    <div>
-      <p class="text-sm">
-        Progress:
-      </p>
-      <div class="whitespace-pre-wrap break-all text-sm opacity-70">
-        {Object.entries(currentExtensionState.time)
-          .map(([key, timeSpent]) => `${key}: ${timeSpent || "unknown"} ms`)
-          .join("\n")}
-      </div>
-    </div>
-  {/if}
-  <button
-    aria-label="Remove this extension"
-    class="absolute flex rounded-md bg-neutral-200 p-2 transition-[background-color] -right-2 -top-2 dark:bg-neutral-800 hover:bg-white dark:hover:bg-black"
-    onclick={() => {
-      removeExtension(extension[0]);
-      refetch();
-    }}
+  {#if actionError}<p role="alert" class="text-sm text-rose-700 dark:text-rose-300">
+      {actionError}
+    </p>{/if}
+  <div class="flex flex-wrap gap-2">
+    {#each manifest.capabilities as capability}
+      <span class="rounded-md bg-neutral-100 px-2 py-1 text-xs dark:bg-neutral-800"
+        >{capability}</span
+      >
+    {/each}
+  </div>
+  <div class="space-y-1 text-sm text-neutral-600 dark:text-neutral-400">
+    <p>Hosts · {manifest.permissions.hosts.join(", ") || "None"}</p>
+    {#if manifest.permissions.embedOrigins?.length}
+      <p>Embeds · {manifest.permissions.embedOrigins.join(", ")}</p>
+    {/if}
+    {#if manifest.permissions.needsProxy}<p>Uses your CORS proxy when configured.</p>{/if}
+  </div>
+  <div
+    class="flex items-start justify-between gap-3 border-t border-neutral-200 pt-3 text-sm dark:border-neutral-800"
   >
-    <span class="i-lucide-x block h-5 w-5"></span>
-  </button>
-</div>
+    {#if manifest.settingsSchema?.length}
+      <details class="min-w-0 flex-1">
+        <summary class="cursor-pointer py-1 font-medium hover:text-rose-600">Settings</summary>
+        <PluginSettingsForm {plugin} />
+      </details>
+    {/if}
+    <button
+      class="ml-auto flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950"
+      disabled={pluginsStore.loading}
+      onclick={remove}
+    >
+      <Icon name="trash" size={16} /> Remove
+    </button>
+  </div>
+</article>

@@ -1,204 +1,181 @@
 <script lang="ts">
-  import type { SearchType } from "@/states/search/search.type";
-  import type { AnimeEntryType } from "@/types/anime/anime-entry.type";
-  import type { StatusType } from "@/types/anilist/status.type";
-  import { getQueryParams } from "@/lib/routing";
-  import { createQuery, useQueryClient } from "@tanstack/svelte-query";
-  import { getCurrentSearchState } from "@/states/search/search.svelte";
-  import { getCurrentSettingsState } from "@/states/settings/settings.svelte";
-  import { fetchAnilistByIdMal } from "@/lib/queries/fetch-anilist-by-id-mal";
-  import { NoImageURL } from "@/constants/app";
-  import EpisodeSelector from "@/components/misc/EpisodeSelector.svelte";
-  import HandleWatchHistory from "@/components/misc/HandleWatchHistory.svelte";
-  import Player from "@/components/base/Player.svelte";
-  import ExtensionSelector from "@/components/extensions/ExtensionSelector.svelte";
+  import { onMount } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
+  import EpisodeSelector from "@/components/EpisodeSelector.svelte";
+  import Icon from "@/components/Icon.svelte";
+  import Image from "@/components/Image.svelte";
+  import Player from "@/components/player/Player.svelte";
+  import { fetchAnimeDetail, getCachedSummary, statusLabel } from "@/lib/anilist";
+  import { listAnimeProgress, onChange, type PlaybackProgress } from "@/lib/db";
+  import { buildEpisodes } from "@/lib/episodes";
+  import { normalizeError } from "@/lib/errors";
+  import { awaitPendingProgressWrites } from "@/lib/player/progress";
+  import { router } from "@/lib/router.svelte";
+  import { historyStore } from "@/stores/history.svelte";
+  import { pluginsStore } from "@/stores/plugins.svelte";
+  import { settingsStore } from "@/stores/settings.svelte";
+  import type { AnimeDetail } from "@/types/anime";
 
-  // get the 'tanstack query' client
-  const queryClient = useQueryClient();
-  // get user's anime search state
-  const searchState: SearchType = getCurrentSearchState().current;
-  // get cached query data with user's search value (either returns data or 'undefined')
-  const currentData: Array<AnimeEntryType> | undefined = queryClient.getQueryData(
-    // we don't care about reactivity here
-    ["anime", "anilist", "search", searchState.value],
-  );
-  // get some data from search params
-  const idMal = getQueryParams()["idMal"];
-  const initialEpisode = Number(getQueryParams()["episode"]);
+  let { id, episode }: { id: number; episode: number } = $props();
 
-  let foundAnime = $state<AnimeEntryType | undefined>(
-    (currentData ?? []).find((entry: AnimeEntryType) => entry?.idMal?.toString?.() === idMal),
-  );
+  const selectedEpisode = $derived(episode);
+  const summary = $derived(getCachedSummary(id));
+  let detail = $state.raw<AnimeDetail | null>(null);
+  const anime = $derived(detail ?? summary);
+  const episodes = $derived(anime ? buildEpisodes(anime) : []);
+  const watchedEpisodes = new SvelteSet<number>();
+  let failure = $state<string | null>(null);
+  let attempt = $state(0);
 
-  const fetchedAnime = createQuery({
+  let progressFailure = $state("");
 
-    /*
-     * make an anilist fetch only if cache is empty or currentData is an empty array.
-     * for example, it can occur when user loads this anime page as a new page or reloads it
-     */
-    "enabled": currentData === undefined ||
-      currentData.length === 0 ||
-      // we don't care about reactivity in this case
-      foundAnime === undefined,
-    "queryKey": ["anime", "anilist", "idMal", idMal],
-    "queryFn" : () => fetchAnilistByIdMal(idMal),
+  let progressRevision = 0;
+  let refreshing = 0;
+  let disposed = false;
+
+  async function refresh() {
+    const revision = ++progressRevision;
+    refreshing++;
+    try {
+      await awaitPendingProgressWrites();
+      if (revision !== progressRevision) return;
+      const entries = await listAnimeProgress(id);
+      if (revision !== progressRevision) return;
+      progressFailure = "";
+      watchedEpisodes.clear();
+      for (const entry of entries) {
+        if (entry.completed || entry.positionSec > 0) watchedEpisodes.add(entry.episode);
+      }
+    } catch (error) {
+      if (revision === progressRevision) progressFailure = normalizeError(error).message;
+    } finally {
+      refreshing--;
+    }
+  }
+
+  onMount(() => {
+    const disconnect = pluginsStore.connect();
+    const unsubscribe = onChange("history", refresh);
+    void refresh();
+    return () => {
+      disposed = true;
+      progressRevision++;
+      unsubscribe();
+      disconnect();
+    };
   });
 
-  const id = $derived<number>(
-    foundAnime?.id ??
-    $fetchedAnime?.data?.id ??
-    0,
-  );
-  const title = $derived<string>(
-    foundAnime?.title?.english ??
-    foundAnime?.title?.romaji ??
-    foundAnime?.title?.native ??
-    $fetchedAnime?.data?.title?.english ??
-    $fetchedAnime?.data?.title?.romaji ??
-    $fetchedAnime?.data?.title?.native ??
-    "unknown",
-  );
-  const coverImage = $derived<string>(
-    foundAnime?.coverImage?.extraLarge ??
-    $fetchedAnime?.data?.coverImage?.extraLarge ??
-    NoImageURL,
-  );
-  const status = $derived<StatusType>(
-    foundAnime?.status ??
-    $fetchedAnime?.data?.status ??
-    "NOT_YET_RELEASED",
-  );
-  const score = $derived<number>(
-    foundAnime?.averageScore ??
-    $fetchedAnime?.data?.averageScore ??
-    0,
-  );
-  const episodes = $derived.by<Array<{
-    "url"        : string;
-    "title"      : string;
-    "thumbnail"  : string;
-    "description": string;
-  }>>(() => {
-    const episodesCount = foundAnime?.episodes ?? $fetchedAnime?.data?.episodes ?? 0;
-    const streamingEpisodes = foundAnime?.streamingEpisodes ?? $fetchedAnime?.data?.streamingEpisodes ?? [];
-
-    /*
-     * 'streamingEpisodes' often contains nothing or not full list
-     * that's why we are filling an array from episodes count and override them with data from 'streamingEpisodes'
-     */
-    return Array
-      .from({ "length": episodesCount })
-      .map((_, index) => {
-        const correspondingStreamingEpisode = streamingEpisodes?.[index];
-        const initialEpisodeData = {
-          "url"        : "",
-          "title"      : `Episode ${index + 1}`,
-          "thumbnail"  : coverImage,
-          "description": "",
-        };
-
-        if (correspondingStreamingEpisode?.title === undefined) {
-          return initialEpisodeData;
-        }
-
-        // 'title' format: 'Episode {NUMBER} - {DESCRIPTION}'
-        const extractedDescription =
-          (correspondingStreamingEpisode?.title ?? "")
-            .replace(/Episode \d+ - /, "");
-
-        return {
-          "url"        : correspondingStreamingEpisode?.url ?? "",
-          "title"      : initialEpisodeData.title,
-          "thumbnail"  : correspondingStreamingEpisode?.thumbnail ?? coverImage,
-          "description": extractedDescription,
-        };
-      });
+  $effect(() => {
+    void attempt;
+    const controller = new AbortController();
+    const { signal } = controller;
+    failure = null;
+    void fetchAnimeDetail(id, signal).then(
+      (value) => {
+        if (!signal.aborted) detail = value;
+      },
+      (error: unknown) => {
+        if (signal.aborted) return;
+        failure = normalizeError(error).message;
+      },
+    );
+    return () => controller.abort();
   });
 
-  let episodesSearch = $state<string>("");
-  let toHideImages = $state<boolean>(
-    // we don't care about reactivity, because this value is going to be used as the initial
-    getCurrentSettingsState().current.hideEpisodeImages,
-  );
-  let selectedEpisode = $state<number>(
-    Number.isNaN(initialEpisode) ? 1 : initialEpisode,
-  );
+  function handleSelectEpisode(number: number) {
+    router.replaceEpisode(id, number);
+  }
+
+  const handleProgress = $derived.by(() => {
+    // The outgoing player may flush after the route has moved to another episode.
+    const current = selectedEpisode;
+    return (progress: Pick<PlaybackProgress, "completed" | "positionSec">) => {
+      if (disposed) return;
+      progressRevision++;
+      if (progress.completed || progress.positionSec > 0) watchedEpisodes.add(current);
+      else watchedEpisodes.delete(current);
+      if (refreshing) void refresh();
+    };
+  });
 </script>
 
-<!-- add an anime to the watch history only if it has an 'idMal' field -->
-{#if (foundAnime?.idMal ?? $fetchedAnime.data?.idMal) !== undefined}
-  <HandleWatchHistory
-    id={id}
-    idMal={Number(foundAnime?.idMal ?? $fetchedAnime.data?.idMal)}
-    title={title}
-    coverImage={episodes[selectedEpisode - 1]?.thumbnail ?? coverImage}
-    status={status}
-    score={score}
-    episodes={episodes.length}
-    currentEpisode={selectedEpisode}
-  />
-{/if}
-<div class="flex justify-center p-4">
-  <!-- this layout was inspired by https://www.miruro.to/ -->
-  <div class="max-w-320 w-full flex flex-col gap-4">
-    <!-- player and episode selector will be on the same row on large screens -->
-    <!-- and will be on the two different rows on smaller screens -->
-    <div class="grid cols-1 rows-3 h-full w-full gap-4 lg:cols-3 lg:rows-1 sm:rows-2">
-      <!-- all player extensions will mount on this element -->
-      <Player
-        title={title.toLowerCase()}
-        episode={selectedEpisode}
-        idMal={Number(idMal)}
-      />
-      <!-- min-h-48 here to fix some issues with old browsers -->
-      <div class="relative col-span-1 row-span-2 min-h-48 sm:row-span-1">
-        <!-- the only way to ensure that episode selector will not exceed player's height -->
-        <div class="absolute bottom-0 left-0 right-0 top-0 flex flex-col rounded-md bg-neutral-100 p-2 dark:bg-neutral-900">
-          <div class="flex flex-nowrap gap-2">
-            <input
-              type="text"
-              bind:value={episodesSearch}
-              class="w-full rounded-md bg-neutral-200 px-3 py-2 text-sm dark:bg-neutral-800 focus:outline-none placeholder-neutral-500"
-              placeholder="Search episodes..."
-            />
-            <button
-              aria-label="Change episode selector format"
-              onclick={() => toHideImages = !toHideImages}
-              class="h-9 w-9 flex shrink-0 items-center justify-center rounded-md bg-neutral-200 transition-[background-color] dark:bg-neutral-800 hover:bg-neutral-300 dark:hover:bg-neutral-700"
-            >
-              <span class={[
-                "block h-5 w-5",
-                toHideImages
-                  ? "i-lucide-eye-closed"
-                  : "i-lucide-eye",
-              ]}></span>
-            </button>
-          </div>
-          {#if $fetchedAnime.isFetching}
-            <p class="pt-4 text-center">
-              Loading...
-            </p>
-          {:else if episodes.length === 0}
-            <p class="pt-4 text-center">
-              No episodes
-            </p>
-          {/if}
-          <EpisodeSelector
-            episodes={episodes.filter(filtering => {
-              return filtering.title
-                .toLowerCase()
-                .includes(episodesSearch.toLowerCase());
-            })}
-            coverImage={coverImage}
-            setEpisode={newEpisode => selectedEpisode = newEpisode}
-            toHideImages={toHideImages}
-            selectedEpisode={selectedEpisode}
-          />
-        </div>
-      </div>
-    </div>
-    <div class="flex flex-wrap gap-4 lg:flex-nowrap">
-      <ExtensionSelector />
-    </div>
+<a
+  href="#/"
+  class="mb-6 inline-flex items-center gap-2 rounded-md text-sm text-neutral-600 hover:text-rose-700 dark:text-neutral-300 dark:hover:text-rose-300"
+>
+  <Icon name="arrow-left" size={17} /> Back to Home
+</a>
+
+{#if failure}
+  <div class="mb-6 space-y-2" role="alert">
+    <p>{failure}</p>
+    <button class="font-medium text-rose-700 underline dark:text-rose-300" onclick={() => attempt++}
+      >Retry</button
+    >
   </div>
-</div>
+{/if}
+
+{#if anime}
+  <header class="mb-7 flex items-start gap-4 sm:gap-6">
+    <Image
+      src={anime.coverImage}
+      alt=""
+      class="aspect-2/3 w-20 shrink-0 rounded-lg object-cover sm:w-24"
+    />
+    <div class="min-w-0 flex-1 wrap-anywhere">
+      <h1 class="text-2xl sm:text-3xl">{anime.title}</h1>
+      <ul
+        class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-neutral-600 dark:text-neutral-400"
+      >
+        {#if anime.averageScore !== null}
+          <li class="font-medium text-neutral-900 dark:text-neutral-100">
+            {anime.averageScore}% score
+          </li>
+        {/if}
+        {#if anime.status}<li>{statusLabel[anime.status]}</li>{/if}
+        {#if anime.episodes}<li>
+            {anime.episodes}
+            {anime.episodes === 1 ? "episode" : "episodes"}
+          </li>{/if}
+        {#if detail?.seasonYear}<li>{detail.seasonYear}</li>{/if}
+        {#if detail?.format}<li>{detail.format.replaceAll("_", " ")}</li>{/if}
+      </ul>
+      {#if detail?.description}
+        <details class="mt-3 text-sm">
+          <summary class="w-fit cursor-pointer font-medium text-rose-700 dark:text-rose-300"
+            >Description</summary
+          >
+          <p
+            class="mt-2 max-w-prose leading-relaxed whitespace-pre-line text-neutral-700 dark:text-neutral-300"
+          >
+            {detail.description.replace(/<br\s*\/?>/gi, "\n")}
+          </p>
+        </details>
+      {/if}
+    </div>
+  </header>
+
+  <Player
+    {anime}
+    episode={selectedEpisode}
+    onEpisodeChange={handleSelectEpisode}
+    onProgress={handleProgress}
+  />
+
+  {#if historyStore.saveError}<p role="alert">{historyStore.saveError}</p>{/if}
+  {#if progressFailure}<p role="alert">{progressFailure}</p>{/if}
+  <EpisodeSelector
+    {episodes}
+    {selectedEpisode}
+    coverImage={anime.coverImage}
+    hideImages={settingsStore.settings.hideEpisodeImages}
+    {watchedEpisodes}
+    onSelect={handleSelectEpisode}
+    onToggleHideImages={() =>
+      settingsStore.update({ hideEpisodeImages: !settingsStore.settings.hideEpisodeImages })}
+  />
+{:else if !failure}
+  <p role="status" class="flex items-center gap-2">
+    <Icon name="loader" class="animate-spin" /> Loading anime…
+  </p>
+{/if}
